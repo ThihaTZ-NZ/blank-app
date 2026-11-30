@@ -350,14 +350,135 @@ with overview:
         "This represents port of arrival, not final DC allocation."
     )
 
-    st.markdown("**Historical transit-time description**")
-    transit = bookings[(bookings["Transit Days"] >= 0)
-                       & (bookings["Transit Days"] <= 120)].copy()
-    t1, t2, t3 = st.columns(3)
-    t1.metric("Median ETD→ETA days", "—" if transit.empty else f"{transit['Transit Days'].median():.0f}")
-    t2.metric("Average ETD→ETA days", "—" if transit.empty else f"{transit['Transit Days'].mean():.1f}")
-    t3.metric("Outside 0–120 days", f"{int((bookings['Transit Days'] > 120).sum() + (bookings['Transit Days'] < 0).sum()):,}")
-    st.caption("For descriptive purposes only. Transit-time outliers are excluded from the displayed average/median and remain in the underlying records.")
+    st.markdown("**Historical transit-time analysis by shipping lane**")
+    st.caption(
+        "ETD-to-ETA is the recorded scheduled transit interval, not verified actual "
+        "transit performance. This section considers SEA bookings with consistent "
+        "origin, destination and departure records."
+    )
+
+    # One record per Consol booking is already available in `bookings`.
+    lane_base = bookings.loc[
+        bookings["Transport"].eq("SEA")
+        & bookings["Mode"].isin(["FCL", "LCL"])
+        & bookings["Route Consistent"]
+        & bookings["Departure Consistent"]
+    ].copy()
+
+    lane_base["Transit Days"] = pd.to_numeric(
+        lane_base["Transit Days"], errors="coerce"
+    )
+    lane_base["Valid Transit Days"] = lane_base["Transit Days"].where(
+        lane_base["Transit Days"].between(0, 120, inclusive="both")
+    )
+
+    if lane_base.empty:
+        st.info("No SEA bookings with consistent routes and dates are available.")
+    else:
+        origin_options = ["All origins"] + sorted(
+            lane_base["Origin"].dropna().unique().tolist()
+        )
+        f_origin, f_destination = st.columns(2)
+
+        with f_origin:
+            transit_origin = st.selectbox(
+                "Origin port",
+                origin_options,
+                key="transit_lane_origin"
+            )
+
+        origin_subset = lane_base
+        if transit_origin != "All origins":
+            origin_subset = origin_subset.loc[
+                origin_subset["Origin"].eq(transit_origin)
+            ]
+
+        destination_options = ["All destinations"] + sorted(
+            origin_subset["Destination"].dropna().unique().tolist()
+        )
+
+        with f_destination:
+            transit_destination = st.selectbox(
+                "Destination port",
+                destination_options,
+                key="transit_lane_destination"
+            )
+
+        selected_lane = origin_subset
+        if transit_destination != "All destinations":
+            selected_lane = selected_lane.loc[
+                selected_lane["Destination"].eq(transit_destination)
+            ]
+
+        valid = selected_lane["Valid Transit Days"].dropna()
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Booking count", f"{selected_lane['Consol'].nunique():,}")
+        k2.metric("Valid transit records", f"{len(valid):,}")
+        k3.metric(
+            "Median ETD→ETA",
+            "—" if valid.empty else f"{valid.median():.0f} days"
+        )
+        k4.metric(
+            "Average ETD→ETA",
+            "—" if valid.empty else f"{valid.mean():.1f} days"
+        )
+
+        invalid_count = len(selected_lane) - len(valid)
+        st.caption(
+            f"{invalid_count:,} selected booking(s) have missing or out-of-range "
+            "transit intervals and are excluded from the median and mean "
+            "(valid: 0–120 days)."
+        )
+
+        if 0 < len(valid) < 5:
+            st.warning(
+                "Fewer than five valid transit records: "
+                "treat this lane estimate as limited evidence."
+            )
+        elif valid.empty:
+            st.warning("No valid transit times for the selected lane.")
+
+        st.markdown(
+            "**Shipping-lane comparison (all eligible historical SEA bookings)**"
+        )
+
+        lane_summary = (
+            lane_base.groupby(["Origin", "Destination"], dropna=False)
+            .agg(
+                **{
+                    "Bookings": ("Consol", "nunique"),
+                    "Valid records": ("Valid Transit Days", "count"),
+                    "Median ETD–ETA (days)": ("Valid Transit Days", "median"),
+                    "Average ETD–ETA (days)": ("Valid Transit Days", "mean"),
+                }
+            )
+            .reset_index()
+            .sort_values(
+                ["Bookings", "Origin", "Destination"],
+                ascending=[False, True, True]
+            )
+        )
+
+        lane_summary["Excluded records"] = (
+            lane_summary["Bookings"] - lane_summary["Valid records"]
+        )
+        lane_summary["Evidence"] = lane_summary["Valid records"].apply(
+            lambda n: "Limited (<5 valid)" if n < 5 else "5+ valid records"
+        )
+
+        st.dataframe(
+            lane_summary.round(1),
+            use_container_width=True,
+            hide_index=True,
+            height=350
+        )
+
+        st.caption(
+            "The table uses the full eligible historical SEA population, "
+            "independent of the two lane selectors above. Values are indicative "
+            "scheduling assumptions, not guaranteed lead times or proof of cargo readiness."
+        )
 
     st.markdown("**Bookings — traceable historical baseline**")
     destination_options = ["All"] + sorted(bookings["Destination"].dropna().unique().tolist())
@@ -424,81 +545,245 @@ with quality:
 with suppliers_tab:
     st.subheader("Supplier segmentation — historical booking frequency")
     st.caption(
-        "Pareto is based on booking counts, **not CBM, container utilisation or "
-        "freight spend**. The additive chart includes only bookings linked to "
-        "exactly one identifiable supplier. Multi-supplier and unlinked bookings "
-        "are reported separately instead of allocating the same booking to every supplier."
+        "Supplier frequency is measured in distinct Consol booking references, "
+        "not CBM, container utilisation or freight spend. Only bookings with "
+        "one identifiable supplier are attributed to a supplier; multi-supplier "
+        "and unlinked bookings are counted separately."
     )
-    s1, s2, s3 = st.columns(3)
-    s1.metric("Suppliers in PO data", f"{po['Supplier ID'].replace('', pd.NA).nunique():,}")
-    s2.metric("Single-supplier bookings", f"{int(bookings['Supplier Count'].eq(1).sum()):,}")
-    s3.metric("Multi-supplier / unknown", f"{int(bookings['Supplier Count'].ne(1).sum()):,}")
 
-    if not supplier_table.empty:
-        top_limit = min(30, len(supplier_table))
-        top_n = st.slider("Suppliers displayed in chart", 1, top_limit, min(15, top_limit))
-        
-        supplier_chart_data = (
-            supplier_table
-            .sort_values("Bookings", ascending=False)
-            .head(top_n)
-            [["Supplier ID", "Bookings"]]
-            .copy()
+    # 1. PERIOD FILTER — controls all results on this tab.
+    date_col, month_col = st.columns(2)
+    with date_col:
+        supplier_date_basis = st.radio(
+            "Date basis",
+            ["ETD", "Freight Month"],
+            horizontal=True,
+            key="supplier_date_basis",
+            help="ETD is the recorded estimated departure date; Freight Month "
+                 "is the export's reporting month.",
         )
 
-        supplier_chart_data["Supplier ID"] = (
-            supplier_chart_data["Supplier ID"].astype(str)
+    source_dates = pd.to_datetime(bookings[supplier_date_basis], errors="coerce")
+    month_values = source_dates.dt.to_period("M")
+    available_months = sorted(
+        month_values.dropna().astype(str).unique().tolist()
+    )
+
+    with month_col:
+        selected_month = st.selectbox(
+            "Shipping month",
+            ["All months"] + available_months,
+            key=f"supplier_month_{supplier_date_basis.replace(' ', '_').lower()}",
         )
 
-        supplier_chart = alt.Chart(
-            supplier_chart_data
-        ).mark_bar().encode(
-            x=alt.X(
-                "Supplier ID:N",
-                sort=alt.SortField(
-                    field="Bookings",
-                    order="descending"
+    if selected_month == "All months":
+        period_bookings = bookings.copy()
+    else:
+        period_bookings = bookings.loc[
+            month_values.eq(pd.Period(selected_month))
+        ].copy()
+
+    st.caption(
+        f"Viewing {selected_month.lower() if selected_month == 'All months' else selected_month} "
+        f"using {supplier_date_basis}. All charts and tables below follow this selection. "
+        "For a selected month, bookings with missing dates are excluded."
+    )
+
+    # 2. KPIs and single-supplier population.
+    period_single = period_bookings.loc[
+        period_bookings["Supplier Count"].eq(1)
+        & period_bookings["Single Supplier"].ne("")
+    ].copy()
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Suppliers in PO data (all)",
+              f"{po['Supplier ID'].replace('', pd.NA).nunique():,}")
+    k2.metric("Active single-booking suppliers",
+              f"{period_single['Single Supplier'].nunique():,}")
+    k3.metric("Single-supplier bookings", f"{len(period_single):,}")
+    k4.metric("Multi-supplier / unknown",
+              f"{int(period_bookings['Supplier Count'].ne(1).sum()):,}")
+
+    if period_bookings.empty:
+        st.info("No booking references fall in the selected month.")
+    else:
+        # 3. Recalculate Pareto within the selected period.
+        supplier_frequency = (
+            period_single.groupby("Single Supplier")
+            .agg(**{
+                "Bookings": ("Consol", "nunique"),
+                "Associated Containers": ("Physical Containers", "sum"),
+                "Matched PO References": ("Matched PO Count", "sum"),
+            })
+            .reset_index()
+            .rename(columns={"Single Supplier": "Supplier ID"})
+            .sort_values(["Bookings", "Supplier ID"], ascending=[False, True])
+            .reset_index(drop=True)
+        )
+
+        if supplier_frequency.empty:
+            st.info("There are no single-supplier bookings in this period.")
+        else:
+            total_single = supplier_frequency["Bookings"].sum()
+            supplier_frequency["Share (%)"] = (
+                supplier_frequency["Bookings"] / total_single * 100
+            )
+            supplier_frequency["Cumulative Share (%)"] = (
+                supplier_frequency["Share (%)"].cumsum()
+            )
+            supplier_frequency.insert(
+                0, "Rank", range(1, len(supplier_frequency) + 1)
+            )
+
+            top_limit = min(30, len(supplier_frequency))
+            top_n = st.slider(
+                "Suppliers displayed in chart", 1, top_limit,
+                min(15, top_limit), key="supplier_chart_top_n",
+            )
+
+            chart_data = supplier_frequency.head(top_n)[
+                ["Supplier ID", "Bookings"]
+            ].copy()
+            chart_data["Supplier ID"] = chart_data["Supplier ID"].astype(str)
+
+            chart = alt.Chart(chart_data).mark_bar().encode(
+                x=alt.X(
+                    "Supplier ID:N",
+                    sort=alt.SortField(field="Bookings", order="descending"),
+                    axis=alt.Axis(title="Supplier ID", labelAngle=-65),
                 ),
-                axis=alt.Axis(
-                    title="Supplier ID",
-                    labelAngle=-65
-                )
-            ),
-            y=alt.Y(
-                "Bookings:Q",
-                title="Historical bookings"
-            ),
-            tooltip=[
-                alt.Tooltip("Supplier ID:N"),
-                alt.Tooltip("Bookings:Q")
-            ]
-        ).properties(height=310)
+                y=alt.Y("Bookings:Q", title="Historical bookings"),
+                tooltip=["Supplier ID:N", "Bookings:Q"],
+            ).properties(height=310)
 
-        st.altair_chart(
-            supplier_chart,
-            use_container_width=True
-        )
+            st.altair_chart(chart, use_container_width=True)
 
-        threshold = supplier_table["Cumulative Share (%)"].ge(80)
-        n_80 = int(threshold.idxmax() + 1) if threshold.any() else len(supplier_table)
+            reached_80 = supplier_frequency["Cumulative Share (%)"].ge(80)
+            n_80 = int(reached_80.idxmax() + 1)
+            st.caption(
+                f"{n_80} of {len(supplier_frequency):,} active supplier(s) "
+                "account for at least 80% of bookings in the selected "
+                "single-supplier subset. This is booking-frequency Pareto, "
+                "not a cost, CBM or SKU ABC analysis."
+            )
+
+            st.dataframe(
+                supplier_frequency.round(2),
+                use_container_width=True,
+                hide_index=True,
+                height=320,
+            )
+
+        # 4. NEW: supplier-by-lane frequency table.
+        st.markdown("**Supplier-by-shipping-lane booking frequency**")
         st.caption(
-            f"{n_80} supplier(s) account for at least 80% of the "
-            "bookings in the single-supplier subset. This is a frequency "
-            "measure, not an ABC or CBM classification."
+            "One row per supplier and origin–destination lane. Each Consol is "
+            "counted only once within a supplier/lane. Bookings with mixed or "
+            "unresolved ports are excluded. The table cannot establish "
+            "available capacity or consolidation feasibility."
         )
-        st.dataframe(supplier_table.round(2), use_container_width=True, hide_index=True, height=350)
 
-    st.markdown("**Purchasing-group relationships**")
-    group_data = result["booking_po"][result["booking_po"]["PO Found"]]
-    # Count distinct bookings per purchasing group; groups can overlap.
-    po_groups = po[["Purchasing Document", "Purchasing Group"]].drop_duplicates()
-    group_bookings = group_data.merge(
-        po_groups, left_on="PO Number", right_on="Purchasing Document", how="inner"
-    )[["Consol", "Purchasing Group"]].drop_duplicates()
-    counts = (group_bookings.groupby("Purchasing Group")["Consol"].nunique()
-              .sort_values(ascending=False).rename("Associated Bookings"))
-    st.bar_chart(counts, height=260)
-    st.caption("If a booking contains several purchasing groups, it is counted once in each group; do not sum group counts as unique total bookings.")
+        valid_routes = period_single.loc[
+            period_single["Route Consistent"]
+            & period_single["Origin"].notna()
+            & period_single["Destination"].notna()
+            & period_single["Origin"].ne("")
+            & period_single["Destination"].ne("")
+            & period_single["Origin"].ne("(MIXED)")
+            & period_single["Destination"].ne("(MIXED)")
+        ].copy()
+
+        lane_frequency = (
+            valid_routes.groupby(
+                ["Single Supplier", "Origin", "Destination"],
+                dropna=False,
+            )["Consol"]
+            .nunique()
+            .reset_index(name="Booking count")
+            .rename(columns={"Single Supplier": "Supplier ID"})
+            .sort_values(
+                ["Booking count", "Origin", "Destination", "Supplier ID"],
+                ascending=[False, True, True, True],
+            )
+            .reset_index(drop=True)
+        )
+
+        if lane_frequency.empty:
+            st.info("No supplier/lane records are available for this period.")
+        else:
+            lane_supplier = st.selectbox(
+                "Filter lane table by supplier",
+                ["All suppliers"]
+                + sorted(lane_frequency["Supplier ID"].astype(str).unique().tolist()),
+                key="supplier_lane_filter",
+            )
+
+            lane_display = lane_frequency
+
+            if lane_supplier != "All suppliers":
+                lane_display = lane_display.loc[
+                    lane_display["Supplier ID"].astype(str).eq(lane_supplier)
+                ]
+
+            st.dataframe(
+                lane_display,
+                use_container_width=True,
+                hide_index=True,
+                height=360,
+            )
+
+            st.download_button(
+                "Download supplier-by-lane table (CSV)",
+                data=lane_display.to_csv(index=False).encode("utf-8-sig"),
+                file_name="supplier_lane_frequency.csv",
+                mime="text/csv",
+                key="supplier_lane_download",
+            )
+
+        # 5. Purchasing-group view follows the same date filter.
+        st.markdown("**Purchasing-group relationships**")
+
+        matched_links = result["booking_po"].loc[
+            result["booking_po"]["PO Found"],
+            ["Consol", "PO Number"]
+        ].drop_duplicates()
+
+        po_groups = po[
+            ["Purchasing Document", "Purchasing Group"]
+        ].drop_duplicates()
+
+        group_bookings = (
+            matched_links.merge(
+                period_bookings[["Consol"]].drop_duplicates(),
+                on="Consol",
+                how="inner"
+            )
+            .merge(
+                po_groups,
+                left_on="PO Number",
+                right_on="Purchasing Document",
+                how="inner"
+            )
+            [["Consol", "Purchasing Group"]]
+            .drop_duplicates()
+        )
+
+        counts = (
+            group_bookings.groupby("Purchasing Group")["Consol"]
+            .nunique()
+            .sort_values(ascending=False)
+            .rename("Associated Bookings")
+        )
+
+        if counts.empty:
+            st.info("No purchasing-group records for the selected period.")
+        else:
+            st.bar_chart(counts, height=260)
+
+        st.caption(
+            "A booking linked to more than one purchasing group is counted "
+            "once per group; do not sum purchasing-group counts as unique bookings."
+        )
 
 with sku_tab:
     st.subheader("SKU & NI/SI Allocation")

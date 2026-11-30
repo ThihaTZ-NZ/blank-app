@@ -1229,53 +1229,392 @@ with screening:
                 screen_bookings, window_days=window_days,
                 origin=screen_origin, destination=screen_destination,
             )
-    a, b, c, d = st.columns(4)
-    a.metric("Bookings in ETD period", f"{len(screen_bookings):,}")
-    b.metric("Eligible SEA bookings", f"{n_eligible:,}")
-    c.metric("Route/date-matched pairs", f"{len(pairs):,}")
-    d.metric(
-        "Distinct bookings referenced",
-        f"{pd.unique(pairs[['Consol A', 'Consol B']].to_numpy().ravel()).size if not pairs.empty else 0:,}",
-    )
-    if truncated:
-        st.error("Pair generation hit its safety cap. This is an incomplete result; narrow the route filters.")
-
-    if pairs.empty:
-        st.info("No separate bookings meet the selected same-port and ETD-gap rules.")
-    else:
-        f1, f2 = st.columns(2)
-        with f1:
-            selected_type = st.selectbox(
-                "Mode composition", ["All"] + sorted(pairs["Mode Combination"].unique().tolist())
-            )
-        with f2:
-            selected_relation = st.selectbox(
-                "Supplier relationship", ["All"] + sorted(pairs["Supplier Relationship"].unique().tolist())
-            )
-        show = pairs.copy()
-        if selected_type != "All":
-            show = show[show["Mode Combination"] == selected_type]
-        if selected_relation != "All":
-            show = show[show["Supplier Relationship"] == selected_relation]
-        st.markdown("**Compatibility screening matrix (pairs)**")
-        st.write(f"{len(show):,} matching pair(s) after filters")
-        st.dataframe(show, use_container_width=True, hide_index=True, height=420)
-        st.caption(
-            "Overlap indicators are calculated against the full route/date-screened "
-            "pair set, not just the currently displayed filters. No capacity pass/fail "
-            "is computed because loaded CBM and weight are absent."
+    
+    # Count unique bookings across both sides of the pair matrix.
+    def distinct_bookings(pair_frame):
+        if pair_frame.empty:
+            return 0
+        return len(
+            set(pair_frame["Consol A"].dropna())
+            | set(pair_frame["Consol B"].dropna())
         )
 
-        st.markdown("**Inspect a candidate and its underlying bookings**")
+    # 1. MODE AND SUPPLIER FILTERS
+    selected_type = "All"
+    selected_relation = "All"
+
+    if not pairs.empty:
+        f1, f2 = st.columns(2)
+
+        with f1:
+            selected_type = st.selectbox(
+                "Mode composition",
+                ["All"] + sorted(
+                    pairs["Mode Combination"].dropna().unique().tolist()
+                ),
+                key="screen_mode_composition",
+            )
+
+        with f2:
+            selected_relation = st.selectbox(
+                "Supplier relationship",
+                ["All"] + sorted(
+                    pairs["Supplier Relationship"].dropna().unique().tolist()
+                ),
+                key="screen_supplier_relationship",
+            )
+
+    # Apply both filters to the main screening results.
+    show = pairs.copy()
+
+    if not show.empty:
+        if selected_type != "All":
+            show = show.loc[
+                show["Mode Combination"].eq(selected_type)
+            ]
+
+        if selected_relation != "All":
+            show = show.loc[
+                show["Supplier Relationship"].eq(selected_relation)
+            ]
+
+    # Separate cross-supplier population for diagnostic analysis.
+    # It follows the date, route, window and mode filters,
+    # independently of the supplier relationship dropdown.
+    cross_pairs = pairs.copy()
+
+    if not cross_pairs.empty:
+        if selected_type != "All":
+            cross_pairs = cross_pairs.loc[
+                cross_pairs["Mode Combination"].eq(selected_type)
+            ]
+
+        cross_pairs = cross_pairs.loc[
+            cross_pairs["Supplier Relationship"].eq(
+                "Different suppliers"
+            )
+        ]
+
+    # 2. UPDATED SCREENING KPIs
+    st.markdown("### Compatibility screening summary")
+
+    a, b, c, d, e = st.columns(5)
+
+    a.metric(
+        "Bookings in ETD period",
+        f"{len(screen_bookings):,}"
+    )
+
+    b.metric(
+        "Eligible SEA bookings",
+        f"{n_eligible:,}"
+    )
+
+    c.metric(
+        "Matching pairs (filtered)",
+        f"{len(show):,}"
+    )
+
+    d.metric(
+        "Distinct bookings (filtered)",
+        f"{distinct_bookings(show):,}"
+    )
+
+    e.metric(
+        "Distinct bookings in different-supplier pairs",
+        f"{distinct_bookings(cross_pairs):,}"
+    )
+
+    st.caption(
+        "Matching pairs and distinct bookings (filtered) follow both "
+        "Mode composition and Supplier relationship. "
+        "The final KPI independently reports different-supplier matches "
+        "under the selected date, route, ETD-gap and mode settings. "
+        "Eligible SEA bookings is counted before pair-level filters."
+    )
+
+    if truncated:
+        st.error(
+            "Pair generation reached its safety cap. "
+            "Results for this window are incomplete. "
+            "Narrow the route filters."
+        )
+
+    # 3. EXISTING COMPATIBILITY SCREENING MATRIX
+    st.markdown("**Compatibility screening matrix (pairs)**")
+
+    st.write(
+        f"{len(show):,} matching pair(s) after filters"
+    )
+
+    if show.empty:
+        st.info(
+            "No booking pairs meet the selected filters."
+        )
+
+    else:
+        st.dataframe(
+            show,
+            use_container_width=True,
+            hide_index=True,
+            height=420
+        )
+
+        st.caption(
+            "Bookings may appear in multiple candidate pairs. "
+            "Overlap indicators in the matrix are based on the "
+            "original route/date-screened pair population. "
+            "These candidates are not verified container reductions "
+            "or independent cost-saving opportunities."
+        )
+
+    # 4. COMPARISON OF 7-, 14- AND 21-DAY WINDOWS
+    st.markdown(
+        "### Cross-supplier compatibility across ETD windows"
+    )
+
+    st.caption(
+        "This table compares all three ETD-gap assumptions using "
+        "the currently selected ETD period, origin, destination "
+        "and mode. Different-supplier statistics are shown "
+        "regardless of the supplier relationship dropdown."
+    )
+
+    if screen_bookings.empty:
+        st.info(
+            "No bookings are available for the selected period."
+        )
+
+    else:
+        # Generate the maximum 21-day candidate population once.
+        # Smaller windows are subsets of this population.
+        if window_days == 21:
+            comparison_pairs = pairs
+            comparison_truncated = truncated
+
+        else:
+            with st.spinner(
+                "Comparing 7-, 14- and 21-day windows..."
+            ):
+                comparison_pairs, comparison_truncated, _ = (
+                    screen_pairs(
+                        screen_bookings,
+                        window_days=21,
+                        origin=screen_origin,
+                        destination=screen_destination,
+                    )
+                )
+
+        if comparison_truncated:
+            st.warning(
+                "The 21-day comparison reached the safety cap. "
+                "The full comparison cannot be calculated reliably. "
+                "Please narrow the origin/destination filters."
+            )
+
+        elif comparison_pairs.empty:
+            st.info(
+                "No compatible booking pairs found "
+                "for the comparison."
+            )
+
+        else:
+            etd_differences = pd.to_numeric(
+                comparison_pairs["ETD Gap (Days)"],
+                errors="coerce"
+            )
+
+            comparison_rows = []
+
+            for gap in [7, 14, 21]:
+
+                window_set = comparison_pairs.loc[
+                    etd_differences.le(gap)
+                ]
+
+                # Apply mode filter.
+                if selected_type != "All":
+                    window_set = window_set.loc[
+                        window_set["Mode Combination"].eq(
+                            selected_type
+                        )
+                    ]
+
+                # Pair counts for the currently selected relationship.
+                selected_set = window_set
+
+                if selected_relation != "All":
+                    selected_set = window_set.loc[
+                        window_set["Supplier Relationship"].eq(
+                            selected_relation
+                        )
+                    ]
+
+                # Independent different-supplier comparison.
+                cross_set = window_set.loc[
+                    window_set["Supplier Relationship"].eq(
+                        "Different suppliers"
+                    )
+                ]
+
+                cross_unique = distinct_bookings(cross_set)
+
+                coverage = (
+                    cross_unique / n_eligible * 100
+                    if n_eligible > 0
+                    else 0
+                )
+
+                comparison_rows.append({
+                    "Max ETD gap (days)": gap,
+                    "Pairs (selected relationship)": len(
+                        selected_set
+                    ),
+                    "Distinct bookings (selected relationship)":
+                        distinct_bookings(selected_set),
+                    "Different-supplier pairs": len(cross_set),
+                    "Distinct bookings in different-supplier pairs":
+                        cross_unique,
+                    "Cross-supplier booking coverage (%)":
+                        round(coverage, 1),
+                })
+
+            comparison_df = pd.DataFrame(
+                comparison_rows
+            )
+
+            st.dataframe(
+                comparison_df,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.caption(
+                "Coverage (%) = distinct bookings involved in "
+                "different-supplier pairs / eligible SEA bookings × 100. "
+                "Each booking is counted once within a window, "
+                "even if it appears in several pairs."
+            )
+
+    # 5. DIFFERENT-SUPPLIER SHIPPING-LANE BREAKDOWN
+    st.markdown(
+        "### Different-supplier compatibility by shipping lane"
+    )
+
+    st.caption(
+        "This table uses the selected ETD period, ETD gap, "
+        "origin/destination filters and mode. "
+        "It always analyses different-supplier pairs."
+    )
+
+    if cross_pairs.empty:
+        st.info(
+            "No different-supplier pairs meet the selected conditions."
+        )
+
+    else:
+        lane_rows = []
+
+        for (origin, destination), group in cross_pairs.groupby(
+            ["Origin", "Destination"],
+            dropna=False
+        ):
+
+            lane_rows.append({
+                "Origin": origin,
+                "Destination": destination,
+                "Different-supplier pairs": len(group),
+                "Distinct bookings involved":
+                    distinct_bookings(group),
+            })
+
+        lane_summary = pd.DataFrame(
+            lane_rows
+        )
+
+        lane_summary = (
+            lane_summary
+            .sort_values(
+                [
+                    "Different-supplier pairs",
+                    "Distinct bookings involved"
+                ],
+                ascending=[False, False]
+            )
+            .reset_index(drop=True)
+        )
+
+        st.dataframe(
+            lane_summary,
+            use_container_width=True,
+            hide_index=True,
+            height=320
+        )
+
+        st.download_button(
+            "Download lane breakdown (CSV)",
+            data=lane_summary.to_csv(
+                index=False
+            ).encode("utf-8-sig"),
+            file_name="different_supplier_lane_screening.csv",
+            mime="text/csv",
+            key="screen_cross_supplier_lane_csv",
+        )
+
+        st.caption(
+            "Distinct bookings are counted once within each lane. "
+            "Matching pairs may overlap and must not be interpreted "
+            "as achievable container reductions."
+        )
+
+    # 6. PRESERVE THE EXISTING CANDIDATE INSPECTION
+    if not show.empty:
+
+        st.markdown(
+            "**Inspect a candidate and its underlying bookings**"
+        )
+
         options = show.head(350)["Candidate ID"].tolist()
+
         if options:
-            candidate_id = st.selectbox("Candidate ID (first 350 filtered matches)", options)
-            selected = show.loc[show["Candidate ID"] == candidate_id].iloc[0]
-            detail = bookings[bookings["Consol"].isin([selected["Consol A"], selected["Consol B"]])]
-            cols = ["Consol", "ETD", "Origin", "Destination", "Mode",
-                    "Physical Containers", "Supplier IDs", "Matched PO Count"]
-            st.dataframe(detail[cols], use_container_width=True, hide_index=True)
-            st.caption("Supplier IDs come from linked POs. No PO or SKU has been assigned to an individual container.")
+            candidate_id = st.selectbox(
+                "Candidate ID (first 350 filtered matches)",
+                options
+            )
+
+            selected = show.loc[
+                show["Candidate ID"].eq(candidate_id)
+            ].iloc[0]
+
+            detail = bookings.loc[
+                bookings["Consol"].isin([
+                    selected["Consol A"],
+                    selected["Consol B"]
+                ])
+            ]
+
+            cols = [
+                "Consol",
+                "ETD",
+                "Origin",
+                "Destination",
+                "Mode",
+                "Physical Containers",
+                "Supplier IDs",
+                "Matched PO Count"
+            ]
+
+            st.dataframe(
+                detail[cols],
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.caption(
+                "Supplier IDs come from linked POs. "
+                "No PO or SKU has been assigned "
+                "to an individual container."
+            )
 
     with st.expander("Optional: screen groups of 3 or 4 historical bookings"):
         st.write(

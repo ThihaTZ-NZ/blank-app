@@ -1,4 +1,4 @@
-"""Independent historical capacity and consolidation opportunity dashboard — v8.0.
+"""Independent historical capacity and consolidation opportunity dashboard — v8.1.
 
 Add to an existing Streamlit app with:
     from capacity_dashboard import run_capacity_dashboard
@@ -479,7 +479,7 @@ def _bar_chart_top(d, key, value, count=12):
 def run_capacity_dashboard():
     """Render as one selectable mode inside the user's existing application."""
     st.title("Historical Capacity & Consolidation Opportunity Screening")
-    st.caption("Version 8.0 · Container-reduction metrics shown for every candidate")
+    st.caption("Version 8.1 · Unique freight-job coverage KPI · Container-reduction breakdown")
     st.caption("Supplementary historical dataset · Independent analysis · No shipment-level cross-dataset joins")
     st.info(
         "Volume and route/date screening indicators are exploratory only. They do not prove "
@@ -585,7 +585,7 @@ def run_capacity_dashboard():
 
     with quality:
         st.subheader("Data audit — filtered source rows")
-        st.caption("Dashboard v8.0 | Visible container-reduction breakdown | Fixed-destination configuration screening, selectable capacity assumptions and detailed FCL exception tables")
+        st.caption("Dashboard v8.1 | Visible container-reduction breakdown | Fixed-destination configuration screening, selectable capacity assumptions and detailed FCL exception tables")
         st.dataframe(data_quality(view), use_container_width=True, hide_index=True)
 
         duplicates = view.drop(columns=["Source Row", "Month", "Capacity Eligible"],
@@ -1026,16 +1026,68 @@ def run_capacity_dashboard():
             if mechanism != "All":
                 selected = selected.loc[selected["Possible mechanism"].eq(mechanism)]
 
-            a, b, c, d = st.columns(4)
-            a.metric("Eligible FCL source rows", f"{eligible_count:,}")
-            b.metric("Generated review groups", f"{len(groups):,}")
-            c.metric("Pooling-benefit groups after filters", f"{int(selected['Incremental pooling gain'].gt(0).sum()):,}")
-            d.metric("Displayed candidate groups", f"{len(selected):,}")
+           
+            # Unique freight-job coverage: only positive incremental pooling gain,
+            # AFTER applying the origin, destination, supplier relationship,
+            # candidate-result, potential-mechanism and duplicate filters.
+            pooling_groups = selected.loc[
+                pd.to_numeric(selected["Incremental pooling gain"], errors="coerce").gt(0)
+            ].copy()
+
+            pooling_source_rows = {
+                int(row_id.strip())
+                for member_list in pooling_groups["Source rows"].dropna()
+                for row_id in str(member_list).split(",")
+                if row_id.strip()
+            }
+            distinct_pooling_jobs = len(pooling_source_rows)
+            pooling_job_coverage = (
+                100.0 * distinct_pooling_jobs / eligible_count
+                if eligible_count else 0.0
+            )
+
+            st.markdown("#### Screening results")
             st.caption(
-                "Incremental pooling gain compares the pooled configuration against "
-                "reconfiguring each original freight job SEPARATELY. This avoids treating "
-                "equipment-only changes as consolidation benefits. Volume and weight tests "
-                "remain aggregate necessary conditions—not verified loading plans or savings."
+                f"Global actual-departure filter: "
+                f"{start_date:%d %b %Y} – {end_date:%d %b %Y}. "
+                "These counts are for the uploaded freight-job source rows, "
+                "not confirmed individual vessel shipments."
+            )
+
+            # Preserve the existing four metrics in their original order.
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Eligible FCL source rows", f"{eligible_count:,}")
+            k2.metric("Generated review groups", f"{len(groups):,}")
+            k3.metric(
+                "Pooling-benefit groups after filters", f"{len(pooling_groups):,}"
+            )
+            k4.metric("Displayed candidate groups", f"{len(selected):,}")
+
+            # Dedicated, prominent second row: prevents the new KPI from being
+            # hidden or squeezed when Streamlit narrows a five-column metric row.
+            st.markdown("**Distinct freight jobs participating in pooling-benefit groups**")
+            u1, u2 = st.columns(2)
+            u1.metric(
+                "Unique source freight jobs (after filters)",
+                f"{distinct_pooling_jobs:,}",
+            )
+            u2.metric(
+                "Share of all eligible FCL source rows",
+                f"{pooling_job_coverage:.1f}%",
+            )
+            st.caption(
+                "Calculated from the union of Source Row IDs across candidate groups "
+                "with positive additional pooling reduction. All selected candidate filters "
+                "apply, including supplier relationship and exclusion of possible duplicates. "
+                "A freight job appearing in multiple groups counts once. "
+                "The percentage denominator is all eligible FCL source rows under "
+                "the global filters, not only jobs belonging to the selected supplier relationship. "
+                "These are theoretical screening signals, not feasible or additive savings."
+            )
+            st.caption(
+                "Incremental pooling gain compares a pooled configuration against "
+                "reconfiguring the original jobs independently. Volume and weight "
+                "checks alone do not verify stowage, readiness, cost or OSA."
             )
 
             st.markdown("### Container reduction — inspect a candidate")
